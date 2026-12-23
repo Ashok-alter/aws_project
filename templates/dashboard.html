@@ -1,0 +1,44 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Car Garage</title><link rel="stylesheet" href="{{url_for('static',filename='style.css')}}"></head>
+<body><header><div class="logo">SG</div><div><h1>Smart Car Garage</h1><p>Service registration & asynchronous job tracking</p></div><a href="{{url_for('logs')}}">Execution logs ↗</a></header>
+<main>
+{% with messages=get_flashed_messages(with_categories=true) %}{% for kind,msg in messages %}<div class="alert {{kind}}">{{msg}}</div>{% endfor %}{% endwith %}
+<section class="stats" id="stats">
+<div><b>{{counts.total}}</b><small>Total requests</small></div><div><b>{{counts.submitted}}</b><small>Submitted / waiting</small></div>
+<div><b>{{counts.processing}}</b><small>Processing</small></div><div><b>{{counts.completed}}</b><small>Completed</small></div><div><b>{{counts.failed}}</b><small>Failed / DLQ</small></div>
+</section>
+<section class="panel"><p class="eyebrow">NEW SERVICE REQUEST</p><h2>Register a car</h2><p class="muted">Enter customer and vehicle details, then submit a service job.</p>
+<form action="{{url_for('add')}}" method="post"><div class="grid">
+<label>Customer name *<input name="customer" placeholder="e.g. Ravi Kumar" required></label>
+<label>Car number plate *<input name="plate" placeholder="e.g. TS09AB1234" required></label>
+<label>Car colour *<select name="color" required><option value="">Select colour</option>{% for x in ['White','Black','Silver','Grey','Red','Blue','Brown','Other'] %}<option>{{x}}</option>{% endfor %}</select></label>
+<label>Car model *<input name="model" placeholder="e.g. Hyundai i20" required></label>
+<label>Service type *<select name="service" required><option value="">Select service</option>{% for x in ['General service','Oil change','Engine repair','Brake inspection','Tyre service','Battery check','Car wash','Other repair'] %}<option>{{x}}</option>{% endfor %}</select></label>
+<label>Additional notes<input name="notes" placeholder="Optional customer complaint"></label></div>
+<label class="test"><input type="checkbox" name="simulate_failure"> Simulate failure (testing only: this job will fail 3 times and enter DLQ)</label>
+<div class="submitrow"><p><b>Duplicate check:</b> number plate identifies an active job. Colour is descriptive only.</p><button>＋ Add car & submit job</button></div></form></section>
+<section class="panel" id="jobs"><div class="heading"><div><p class="eyebrow">GARAGE WORKFLOW</p><h2>Registered cars & service requests</h2><p class="muted">Status updates every 5 seconds.</p></div><span class="pill">{{records|length}} records</span></div>
+<div class="scroll"><table><thead><tr><th>Job card</th><th>Customer</th><th>Car details</th><th>Service</th><th>Status</th><th>Attempts</th><th>Action</th></tr></thead><tbody>
+{% for r in records %}<tr><td><b>{{r.job_card}}</b><small>{{r.created}}</small></td><td>{{r.customer}}</td><td><b>{{r.plate}}</b><small>{{r.model}} · {{r.color}}</small></td><td>{{r.service}}{% if r.notes %}<small>{{r.notes}}</small>{% endif %}</td>
+<td><span class="status {{r.status|lower}}">{{r.status}}</span>{% if r.error %}<small class="err">{{r.error}}</small>{% endif %}</td><td>{{r.attempts}} / {{max_attempts}}</td>
+<td>{% if r.status=='Failed' %}<form method="post" action="{{url_for('retry',task_id=r.id)}}"><button class="retry">Retry job</button></form>{% else %}—{% endif %}</td></tr>
+{% else %}<tr><td colspan="7" class="empty">No cars registered. Add the first service request above.</td></tr>{% endfor %}</tbody></table></div></section>
+<section class="panel" id="dlq"><div class="heading"><div><p class="eyebrow">FAILURE HANDLING</p><h2>Dead-Letter Queue</h2><p class="muted">Jobs that failed after {{max_attempts}} automatic attempts.</p></div><span class="pill red">{{failed|length}} failed jobs</span></div>
+{% if failed %}<div class="scroll"><table><thead><tr><th>Job card</th><th>Plate</th><th>Attempts</th><th>Failure reason</th><th>Moved at</th></tr></thead><tbody>
+{% for d in failed %}<tr><td>{{d.job_card}}</td><td>{{d.plate}}</td><td>{{d.attempts}}</td><td class="err">{{d.reason}}</td><td>{{d.moved_at}}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="empty">No failed jobs in the Dead-Letter Queue.</p>{% endif %}</section>
+<p class="foot">Local demo · Flask + Python Queue + SQLite</p></main>
+<script>
+// Update only the status sections, so the form keeps what you type.
+setInterval(async () => {
+  try {
+    const res = await fetch("{{ url_for('dashboard') }}", {cache: "no-store"});
+    if (!res.ok) return;
+    const page = new DOMParser().parseFromString(await res.text(), "text/html");
+    for (const id of ["stats", "jobs", "dlq"]) {
+      const current = document.getElementById(id), fresh = page.getElementById(id);
+      if (current.innerHTML !== fresh.innerHTML) current.innerHTML = fresh.innerHTML;
+    }
+  } catch (e) { /* server not reachable; try again next time */ }
+}, 5000);
+</script>
+</body></html>
