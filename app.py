@@ -1,114 +1,220 @@
-import os, re, time, uuid, queue, sqlite3, logging, threading
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from datetime import datetime
-from flask import Flask, render_template, request, redirect, url_for, flash
+
+import boto3
+from boto3.dynamodb.conditions import Attr
+from botocore.exceptions import BotoCoreError, ClientError
+from flask import Flask, flash, redirect, render_template, request, url_for
 
 BASE = Path(__file__).resolve().parent
-DB = BASE / "garage.db"
 MAX_ATTEMPTS = 3
+AWS_REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
+REQUESTS_TABLE_NAME = os.environ.get("REQUESTS_TABLE", "ServiceRequests")
+DLQ_TABLE_NAME = os.environ.get("DLQ_TABLE", "DeadLetterJobs")
+SQS_QUEUE_URL = os.environ.get(
+    "SQS_QUEUE_URL",
+    "https://sqs.ap-southeast-2.amazonaws.com/516216669493/CarQ.fifo",
+)
+
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "local-garage-demo-key")
-jobs = queue.Queue()
+app.secret_key = os.environ.get("SECRET_KEY") or uuid.uuid4().hex
+
+dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)
+sqs = boto3.client("sqs", region_name=AWS_REGION)
+requests_table = dynamodb.Table(REQUESTS_TABLE_NAME)
+dlq_table = dynamodb.Table(DLQ_TABLE_NAME)
+
 started = False
 lock = threading.Lock()
 
-logging.basicConfig(filename=str(BASE / "garage.log"), level=logging.INFO,
-                    format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(
+    filename=str(BASE / "garage.log"),
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
 log = logging.getLogger("garage")
 
+
 def now():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
-def connect():
-    c = sqlite3.connect(DB, timeout=15)
-    c.row_factory = sqlite3.Row
-    return c
 
-def init_db():
-    with connect() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS requests(
-          id TEXT PRIMARY KEY, job_card TEXT, customer TEXT, plate TEXT, color TEXT,
-          model TEXT, service TEXT, notes TEXT, status TEXT, attempts INTEGER DEFAULT 0,
-          simulate_failure INTEGER DEFAULT 0, error TEXT, created TEXT, updated TEXT)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS dlq(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, job_card TEXT, plate TEXT,
-          reason TEXT, attempts INTEGER, moved_at TEXT)""")
+def scan_all(table, **kwargs):
+    items = []
+    response = table.scan(**kwargs)
+    items.extend(response.get("Items", []))
+    while "LastEvaluatedKey" in response:
+        response = table.scan(
+            **kwargs, ExclusiveStartKey=response["LastEvaluatedKey"]
+        )
+        items.extend(response.get("Items", []))
+    return items
+
 
 def get_job(task_id):
-    with connect() as c:
-        return c.execute("SELECT * FROM requests WHERE id=?", (task_id,)).fetchone()
+    response = requests_table.get_item(Key={"id": task_id})
+    return response.get("Item")
+
 
 def update(task_id, **fields):
     fields["updated"] = now()
-    sql = ", ".join(f"{k}=?" for k in fields)
-    with connect() as c:
-        c.execute(f"UPDATE requests SET {sql} WHERE id=?", (*fields.values(), task_id))
+    names = {f"#field{index}": name for index, name in enumerate(fields)}
+    values = {f":value{index}": value for index, value in enumerate(fields.values())}
+    assignments = ", ".join(
+        f"#field{index} = :value{index}" for index in range(len(fields))
+    )
+    requests_table.update_item(
+        Key={"id": task_id},
+        UpdateExpression=f"SET {assignments}",
+        ExpressionAttributeNames=names,
+        ExpressionAttributeValues=values,
+    )
 
-def put_dlq(task_id, reason):
-    item = get_job(task_id)
-    with connect() as c:
-        c.execute("INSERT INTO dlq(task_id,job_card,plate,reason,attempts,moved_at) VALUES(?,?,?,?,?,?)",
-                  (task_id, item["job_card"], item["plate"], reason, item["attempts"], now()))
+
+def put_dlq(task_id, item, reason):
+    dlq_table.put_item(
+        Item={
+            "task_id": task_id,
+            "job_card": item["job_card"],
+            "plate": item["plate"],
+            "reason": reason,
+            "attempts": item["attempts"],
+            "moved_at": now(),
+        }
+    )
     update(task_id, status="Failed", error=reason)
-    log.error("%s moved to DLQ: %s", item["job_card"], reason)
+    log.error("%s moved to DynamoDB DLQ: %s", item["job_card"], reason)
+
+
+def send_task(task_id):
+    sqs.send_message(
+        QueueUrl=SQS_QUEUE_URL,
+        MessageBody=json.dumps({"task_id": task_id}),
+        MessageGroupId=task_id,
+        MessageDeduplicationId=uuid.uuid4().hex,
+    )
+
 
 def process(item):
-    time.sleep(2)  # visible background processing delay for demonstration
-    if item["simulate_failure"]:
+    time.sleep(2)
+    if item.get("simulate_failure"):
         raise RuntimeError("Simulated failure requested for testing.")
-    if not item["customer"].strip() or not item["plate"].strip():
+    if not item.get("customer", "").strip() or not item.get("plate", "").strip():
         raise ValueError("Customer or number plate is missing.")
     return f"Service request accepted: {item['service']}"
 
+
+def delete_message(message):
+    sqs.delete_message(
+        QueueUrl=SQS_QUEUE_URL,
+        ReceiptHandle=message["ReceiptHandle"],
+    )
+
+
+def handle_message(message):
+    try:
+        body = json.loads(message.get("Body", ""))
+    except json.JSONDecodeError:
+        log.error("Discarding malformed SQS message.")
+        delete_message(message)
+        return
+
+    task_id = body.get("task_id") if isinstance(body, dict) else None
+    if not task_id:
+        log.error("Discarding SQS message without a task_id.")
+        delete_message(message)
+        return
+
+    item = get_job(task_id)
+    if not item:
+        log.warning("Discarding queue message for missing request %s.", task_id)
+        delete_message(message)
+        return
+    if item.get("status") in ("Completed", "Failed"):
+        delete_message(message)
+        return
+
+    attempt = int(item.get("attempts", 0)) + 1
+    update(task_id, status="Processing", attempts=attempt, error=None)
+    item["attempts"] = attempt
+
+    try:
+        result = process(item)
+    except (RuntimeError, ValueError) as error:
+        reason = str(error)[:400]
+        log.exception("%s failed on attempt %s", item["job_card"], attempt)
+        if attempt < MAX_ATTEMPTS:
+            update(task_id, status="Submitted", error=reason)
+            sqs.change_message_visibility(
+                QueueUrl=SQS_QUEUE_URL,
+                ReceiptHandle=message["ReceiptHandle"],
+                VisibilityTimeout=2,
+            )
+        else:
+            put_dlq(task_id, item, reason)
+            delete_message(message)
+        return
+
+    update(task_id, status="Completed", error=None)
+    log.info("%s completed: %s", item["job_card"], result)
+    delete_message(message)
+
+
 def worker():
-    log.info("Background worker started")
+    log.info("SQS background worker started")
     while True:
-        task_id = jobs.get()
         try:
-            item = get_job(task_id)
-            if not item:
-                continue
-            attempt = item["attempts"] + 1
-            update(task_id, status="Processing", attempts=attempt, error=None)
-            item = get_job(task_id)
-            result = process(item)
-            update(task_id, status="Completed", error=None)
-            log.info("%s completed: %s", item["job_card"], result)
-        except Exception as e:
-            item = get_job(task_id)
-            if item:
-                reason = str(e)[:400]
-                log.exception("%s failed on attempt %s", item["job_card"], item["attempts"])
-                if item["attempts"] < MAX_ATTEMPTS:
-                    update(task_id, status="Submitted", error=reason)
-                    time.sleep(1)
-                    jobs.put(task_id)
-                else:
-                    put_dlq(task_id, reason)
-        finally:
-            jobs.task_done()
+            response = sqs.receive_message(
+                QueueUrl=SQS_QUEUE_URL,
+                MaxNumberOfMessages=1,
+                WaitTimeSeconds=20,
+                VisibilityTimeout=60,
+            )
+            for message in response.get("Messages", []):
+                handle_message(message)
+        except (BotoCoreError, ClientError):
+            log.exception("AWS queue worker error; will retry.")
+            time.sleep(5)
+
 
 def start_worker():
     global started
     with lock:
         if not started:
-            threading.Thread(target=worker, daemon=True, name="garage-worker").start()
+            threading.Thread(
+                target=worker, daemon=True, name="garage-sqs-worker"
+            ).start()
             started = True
+
 
 @app.route("/")
 def dashboard():
-    with connect() as c:
-        records = c.execute("SELECT * FROM requests ORDER BY created DESC").fetchall()
-        failed = c.execute("SELECT * FROM dlq ORDER BY moved_at DESC").fetchall()
+    records = scan_all(requests_table)
+    failed = scan_all(dlq_table)
+    records.sort(key=lambda item: item.get("created", ""), reverse=True)
+    failed.sort(key=lambda item: item.get("moved_at", ""), reverse=True)
     counts = {
-      "total": len(records),
-      "submitted": sum(x["status"] == "Submitted" for x in records),
-      "processing": sum(x["status"] == "Processing" for x in records),
-      "completed": sum(x["status"] == "Completed" for x in records),
-      "failed": sum(x["status"] == "Failed" for x in records)
+        "total": len(records),
+        "submitted": sum(item.get("status") == "Submitted" for item in records),
+        "processing": sum(item.get("status") == "Processing" for item in records),
+        "completed": sum(item.get("status") == "Completed" for item in records),
+        "failed": sum(item.get("status") == "Failed" for item in records),
     }
-    return render_template("dashboard.html", records=records, failed=failed,
-                           counts=counts, max_attempts=MAX_ATTEMPTS)
+    return render_template(
+        "dashboard.html",
+        records=records,
+        failed=failed,
+        counts=counts,
+        max_attempts=MAX_ATTEMPTS,
+    )
+
 
 @app.route("/add", methods=["POST"])
 def add():
@@ -118,51 +224,136 @@ def add():
     model = request.form.get("model", "").strip()
     service = request.form.get("service", "").strip()
     notes = request.form.get("notes", "").strip()
-    simulate = 1 if request.form.get("simulate_failure") else 0
+    simulate = bool(request.form.get("simulate_failure"))
+
     if not all([customer, plate, color, model, service]):
         flash("Please fill all required fields.", "error")
         return redirect(url_for("dashboard"))
     if not (6 <= len(plate) <= 15):
         flash("Enter a valid number plate (6–15 letters/numbers).", "error")
         return redirect(url_for("dashboard"))
-    with connect() as c:
-        active = c.execute("""SELECT job_card,status FROM requests
-          WHERE plate=? AND status IN ('Submitted','Processing') LIMIT 1""", (plate,)).fetchone()
-        if active:
-            flash(f"Duplicate active request: {plate} already belongs to {active['job_card']} ({active['status']}).", "error")
-            return redirect(url_for("dashboard"))
-        task_id = uuid.uuid4().hex[:10].upper()
-        job_card = "GAR-" + datetime.now().strftime("%y%m%d") + "-" + task_id[:4]
-        c.execute("""INSERT INTO requests
-          (id,job_card,customer,plate,color,model,service,notes,status,attempts,
-           simulate_failure,created,updated)
-          VALUES(?,?,?,?,?,?,?,?, 'Submitted',0,?,?,?)""",
-          (task_id,job_card,customer,plate,color,model,service,notes,simulate,now(),now()))
-    jobs.put(task_id)
-    log.info("%s submitted to queue for %s", job_card, plate)
+
+    active = next(
+        (
+            item
+            for item in scan_all(
+                requests_table,
+                FilterExpression=Attr("plate").eq(plate),
+            )
+            if item.get("status") in ("Submitted", "Processing")
+        ),
+        None,
+    )
+    if active:
+        flash(
+            f"Duplicate active request: {plate} already belongs to "
+            f"{active['job_card']} ({active['status']}).",
+            "error",
+        )
+        return redirect(url_for("dashboard"))
+
+    task_id = uuid.uuid4().hex[:10].upper()
+    job_card = "GAR-" + datetime.now(timezone.utc).strftime("%y%m%d") + "-" + task_id[:4]
+    timestamp = now()
+    item = {
+        "id": task_id,
+        "job_card": job_card,
+        "customer": customer,
+        "plate": plate,
+        "color": color,
+        "model": model,
+        "service": service,
+        "notes": notes,
+        "status": "Submitted",
+        "attempts": 0,
+        "simulate_failure": simulate,
+        "created": timestamp,
+        "updated": timestamp,
+    }
+    try:
+        requests_table.put_item(
+            Item=item,
+            ConditionExpression="attribute_not_exists(id)",
+        )
+    except (BotoCoreError, ClientError):
+        log.exception("Could not save request %s to DynamoDB.", job_card)
+        flash("Could not save the request to AWS. Check the EC2 IAM role and DynamoDB table.", "error")
+        return redirect(url_for("dashboard"))
+
+    try:
+        send_task(task_id)
+    except (BotoCoreError, ClientError):
+        log.exception("Could not enqueue request %s in SQS.", job_card)
+        try:
+            requests_table.delete_item(Key={"id": task_id})
+        except (BotoCoreError, ClientError):
+            log.exception("Could not remove unqueued request %s.", job_card)
+        flash("Could not submit the request to SQS. Check the queue URL and EC2 IAM role.", "error")
+        return redirect(url_for("dashboard"))
+
+    log.info("%s submitted to SQS for %s", job_card, plate)
     flash(f"Service request submitted. Job card: {job_card}", "success")
     return redirect(url_for("dashboard"))
+
 
 @app.route("/retry/<task_id>", methods=["POST"])
 def retry(task_id):
     item = get_job(task_id)
-    if not item or item["status"] != "Failed":
+    if not item or item.get("status") != "Failed":
         flash("Only failed jobs can be retried.", "error")
         return redirect(url_for("dashboard"))
-    with connect() as c:
-        c.execute("DELETE FROM dlq WHERE task_id=?", (task_id,))
-    update(task_id, status="Submitted", attempts=0, error=None, simulate_failure=0)
-    jobs.put(task_id)
+
+    try:
+        dlq_table.delete_item(Key={"task_id": task_id})
+        update(
+            task_id,
+            status="Submitted",
+            attempts=0,
+            error=None,
+            simulate_failure=False,
+        )
+        send_task(task_id)
+    except (BotoCoreError, ClientError) as error:
+        log.exception("Could not retry job %s.", item["job_card"])
+        try:
+            update(
+                task_id,
+                status="Failed",
+                attempts=int(item.get("attempts", 0)),
+                error=item.get("error") or str(error)[:400],
+                simulate_failure=item.get("simulate_failure", False),
+            )
+            put_dlq(
+                task_id,
+                item,
+                item.get("error") or str(error)[:400],
+            )
+        except (BotoCoreError, ClientError):
+            log.exception("Could not restore failed job %s.", item["job_card"])
+        flash("AWS could not retry this job. Check the EC2 IAM role and AWS resources.", "error")
+        return redirect(url_for("dashboard"))
+
     flash(f"{item['job_card']} was submitted to the queue again.", "success")
     return redirect(url_for("dashboard"))
 
+
 @app.route("/logs")
 def logs():
-    p = BASE / "garage.log"
-    content = p.read_text(encoding="utf-8", errors="replace") if p.exists() else "No logs yet."
+    path = BASE / "garage.log"
+    content = (
+        path.read_text(encoding="utf-8", errors="replace")
+        if path.exists()
+        else "No logs yet."
+    )
     return render_template("logs.html", content=content[-25000:])
 
-init_db()
+
 start_worker()
+
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True, use_reloader=False)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "5000")),
+        debug=False,
+        use_reloader=False,
+    )
